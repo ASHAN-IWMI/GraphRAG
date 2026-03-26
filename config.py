@@ -15,7 +15,10 @@ class GraphRAGConfig:
     
     # Model settings
     model: str = "mixtral-8x7b-32768"
+    indexing_model: Optional[str] = None
+    query_model: Optional[str] = None
     api_key: Optional[str] = None
+    google_api_key: Optional[str] = None
     
     # Chunking settings
     chunk_size: int = 600
@@ -79,6 +82,17 @@ LEGAL_DOCUMENTS_CONFIG = GraphRAGConfig(
     max_communities=8,            # Broader communities
     global_top_k=6,
     local_top_k=4
+)
+
+# Configuration for the user's specific case
+USER_LEGAL_CONFIG = GraphRAGConfig(
+    indexing_model="mixtral-8x7b-32768",  # Mixtral 8x7B for indexing
+    query_model="gemma-3-12b-it",         # Gemma 3 12B-it for querying
+    chunk_size=800,                       # Specific chunk size requested
+    chunk_overlap=150,                    # High overlap for legal precision
+    max_communities=15,                   # More communities for 80 documents
+    global_top_k=10,                      # Enhanced retrieval parameters
+    local_top_k=8                         # Enhanced retrieval parameters
 )
 
 CUSTOMER_SUPPORT_CONFIG = GraphRAGConfig(
@@ -150,6 +164,9 @@ def create_graphrag_from_config(config: GraphRAGConfig):
     
     return GroqGraphRAG(
         api_key=config.api_key,
+        google_api_key=config.google_api_key,
+        indexing_model=config.indexing_model,
+        query_model=config.query_model,
         model=config.model,
         chunk_size=config.chunk_size,
         chunk_overlap=config.chunk_overlap,
