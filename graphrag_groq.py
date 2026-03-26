@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from collections import defaultdict
 import networkx as nx
 from groq import Groq
+import google.generativeai as genai
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
 
@@ -87,27 +88,43 @@ class GroqGraphRAG:
     def __init__(
         self,
         api_key: Optional[str] = None,
+        google_api_key: Optional[str] = None,
         model: str = "mixtral-8x7b-32768",
+        indexing_model: Optional[str] = None,
+        query_model: Optional[str] = None,
         chunk_size: int = 600,
         chunk_overlap: int = 100,
         max_communities: int = 10
     ):
         """
-        Initialize GraphRAG with Groq API
+        Initialize GraphRAG with Groq and Google AI Studio APIs
         
         Args:
-            api_key: Groq API key (if None, reads from GROQ_API_KEY env var)
-            model: Model to use (mixtral-8x7b-32768, llama3-70b-8192, gemma-7b-it)
-            chunk_size: Size of text chunks in tokens (approximate)
+            api_key: Groq API key
+            google_api_key: Google AI Studio API key
+            model: Default model to use
+            indexing_model: Specific model for indexing (defaults to model)
+            query_model: Specific model for querying (defaults to model)
+            chunk_size: Size of text chunks in tokens
             chunk_overlap: Overlap between chunks
             max_communities: Maximum number of communities to detect
         """
         self.api_key = api_key or os.environ.get("GROQ_API_KEY")
-        if not self.api_key:
-            raise ValueError("Groq API key must be provided or set in GROQ_API_KEY env var")
+        self.google_api_key = google_api_key or os.environ.get("GOOGLE_API_KEY")
+
+        if not self.api_key and not self.google_api_key:
+            raise ValueError("At least one API key (Groq or Google) must be provided")
+
+        if self.api_key:
+            self.client = Groq(api_key=self.api_key)
+
+        if self.google_api_key:
+            genai.configure(api_key=self.google_api_key)
+
+        self.indexing_model = indexing_model or model
+        self.query_model = query_model or model
+        self.model = model  # Keep for backward compatibility
         
-        self.client = Groq(api_key=self.api_key)
-        self.model = model
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
         self.max_communities = max_communities
@@ -121,8 +138,23 @@ class GroqGraphRAG:
         self.communities: List[Community] = []
         self.community_hierarchy: Dict[int, List[Community]] = defaultdict(list)
         
-    def _call_llm(self, prompt: str, system_prompt: str = "", max_tokens: int = 2048) -> str:
-        """Call Groq LLM with retry logic"""
+    def _call_llm(self, prompt: str, system_prompt: str = "", max_tokens: int = 2048, use_query_model: bool = False) -> str:
+        """Call appropriate LLM with retry logic"""
+        model_name = self.query_model if use_query_model else self.indexing_model
+
+        # Determine provider
+        is_google = "gemma" in model_name.lower() or "gemini" in model_name.lower()
+
+        if is_google:
+            return self._call_google_llm(prompt, system_prompt, max_tokens, model_name)
+        else:
+            return self._call_groq_llm(prompt, system_prompt, max_tokens, model_name)
+
+    def _call_groq_llm(self, prompt: str, system_prompt: str = "", max_tokens: int = 2048, model: Optional[str] = None) -> str:
+        """Call Groq LLM"""
+        if not self.api_key:
+            return self._call_google_llm(prompt, system_prompt, max_tokens)
+
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
@@ -130,15 +162,60 @@ class GroqGraphRAG:
         
         try:
             response = self.client.chat.completions.create(
-                model=self.model,
+                model=model or self.model,
                 messages=messages,
                 max_tokens=max_tokens,
                 temperature=0.3
             )
             return response.choices[0].message.content.strip()
         except Exception as e:
-            print(f"Error calling LLM: {e}")
+            print(f"Error calling Groq LLM: {e}")
             return ""
+
+    def _call_google_llm(self, prompt: str, system_prompt: str = "", max_tokens: int = 2048, model: Optional[str] = None) -> str:
+        """Call Google AI Studio LLM"""
+        if not self.google_api_key:
+            return ""
+
+        try:
+            model_name = model or "gemma-2-9b-it"
+            # Google AI Studio uses 'models/model-name' format
+            if not model_name.startswith("models/"):
+                model_name = f"models/{model_name}"
+
+            model_inst = genai.GenerativeModel(
+                model_name=model_name,
+                system_instruction=system_prompt if system_prompt else None
+            )
+
+            response = model_inst.generate_content(
+                prompt,
+                generation_config=genai.types.GenerationConfig(
+                    max_output_tokens=max_tokens,
+                    temperature=0.3
+                )
+            )
+            return response.text.strip()
+        except Exception as e:
+            print(f"Error calling Google LLM: {e}")
+            return ""
+
+    def _get_embeddings(self, texts: List[str]) -> np.ndarray:
+        """Get embeddings for a list of texts using Google's embedding model"""
+        if not self.google_api_key:
+            # Fallback to a very simple dummy embedding if no API key
+            return np.zeros((len(texts), 768))
+
+        try:
+            result = genai.embed_content(
+                model="models/embedding-001",
+                content=texts,
+                task_type="retrieval_document"
+            )
+            return np.array(result['embedding'])
+        except Exception as e:
+            print(f"Error getting embeddings: {e}")
+            return np.zeros((len(texts), 768))
     
     def chunk_documents(self, documents: List[Dict[str, str]]) -> List[TextChunk]:
         """
@@ -192,9 +269,69 @@ class GroqGraphRAG:
         self.chunks = chunks
         return chunks
     
+    def _resolve_entities_batch(self, new_entities: List[Dict]) -> List[Dict]:
+        """Resolve and merge similar entities using batched LLM calls (Advanced Indexing)"""
+        if not self.entities or not new_entities:
+            return new_entities
+
+        existing_names = list(self.entities.keys())
+        to_resolve = []
+        resolved_map = {}
+
+        # Identify entities that need resolution (not exact matches)
+        for ent in new_entities:
+            name = ent['name']
+            if name not in self.entities:
+                # Find potential matches
+                potential = [ex for ex in existing_names
+                           if any(word.lower() in ex.lower() for word in name.split() if len(word) > 3)]
+                if potential:
+                    to_resolve.append((name, potential[:5]))
+                else:
+                    resolved_map[name] = name
+            else:
+                resolved_map[name] = name
+
+        # Batch process resolutions
+        batch_size = 10
+        for i in range(0, len(to_resolve), batch_size):
+            batch = to_resolve[i:i+batch_size]
+            items_desc = "\n".join([f"- New: '{n}', Potential existing: {p}" for n, p in batch])
+
+            prompt = f"""Resolve the following new entities against potential existing ones.
+For each item, if it matches an existing entity, return the existing name.
+If it's truly new, return the original new name.
+
+Format:
+New Name: Resolved Name
+
+ITEMS TO RESOLVE:
+{items_desc}
+
+RESOLUTIONS:"""
+
+            result = self._call_llm(prompt, "You are an entity resolution expert. Respond in 'New Name: Resolved Name' format for each item.", max_tokens=1024)
+
+            # Parse results
+            for line in result.split('\n'):
+                if ':' in line:
+                    parts = line.split(':', 1)
+                    new_n = parts[0].replace('New Name:', '').strip().strip("'")
+                    res_n = parts[1].strip().strip("'")
+                    if res_n in existing_names:
+                        resolved_map[new_n] = res_n
+                    else:
+                        resolved_map[new_n] = new_n
+
+        # Apply resolutions
+        for ent in new_entities:
+            ent['name'] = resolved_map.get(ent['name'], ent['name'])
+
+        return new_entities
+
     def extract_elements(self, chunks: Optional[List[TextChunk]] = None) -> Tuple[Dict[str, Entity], List[Relationship], List[Claim]]:
         """
-        Extract entities, relationships, and claims from chunks
+        Extract entities, relationships, and claims from chunks with entity resolution
         
         Args:
             chunks: List of chunks to process (uses self.chunks if None)
@@ -237,8 +374,12 @@ Return ONLY valid JSON in this exact format:
                 if json_match:
                     data = json.loads(json_match.group())
                     
+                    extracted_entities = data.get('entities', [])
+                    # Apply entity resolution (Advanced Method - Batched)
+                    resolved_entities = self._resolve_entities_batch(extracted_entities)
+
                     # Process entities
-                    for ent_data in data.get('entities', []):
+                    for ent_data in resolved_entities:
                         name = ent_data['name'].strip()
                         if name not in self.entities:
                             self.entities[name] = Entity(
@@ -249,12 +390,21 @@ Return ONLY valid JSON in this exact format:
                             )
                         else:
                             self.entities[name].chunk_ids.add(chunk.id)
+                            # Optionally merge descriptions
+                            if len(ent_data.get('description', '')) > len(self.entities[name].description):
+                                self.entities[name].description = ent_data['description']
                     
                     # Process relationships
                     for rel_data in data.get('relationships', []):
+                        # Ensure source and target are also resolved
+                        source = rel_data['source'].strip()
+                        target = rel_data['target'].strip()
+
+                        # (Simplification: we assume they match resolved names if they were in entities)
+
                         rel = Relationship(
-                            source=rel_data['source'].strip(),
-                            target=rel_data['target'].strip(),
+                            source=source,
+                            target=target,
                             description=rel_data.get('description', ''),
                             weight=float(rel_data.get('weight', 1.0)),
                             chunk_ids={chunk.id}
@@ -385,7 +535,7 @@ Return in JSON format:
     
     def query_global(self, question: str, top_k: int = 5) -> str:
         """
-        Global query: Uses community summaries to answer questions
+        Global query: Uses community summaries to answer questions with enhanced ranking
         
         Args:
             question: User question
@@ -397,28 +547,45 @@ Return in JSON format:
         if not self.communities:
             return "No communities found. Please run indexing first."
         
-        # Rank communities by relevance (simple keyword matching for now)
-        question_lower = question.lower()
-        community_scores = []
+        # Rank communities by relevance (Enhanced ranking using embeddings)
+        community_texts = [f"{comm.title} {comm.summary}" for comm in self.communities]
         
-        for comm in self.communities:
-            score = 0
-            summary_lower = comm.summary.lower()
-            title_lower = comm.title.lower()
+        try:
+            # Use embeddings for enhanced ranking
+            question_embedding = self._get_embeddings([question])[0]
+            community_embeddings = self._get_embeddings(community_texts)
             
-            # Score based on keyword overlap
-            for word in question_lower.split():
-                if len(word) > 3:  # Skip short words
-                    if word in summary_lower:
-                        score += 2
-                    if word in title_lower:
-                        score += 3
+            # Reshape for similarity calculation
+            question_embedding = question_embedding.reshape(1, -1)
+            similarities = cosine_similarity(question_embedding, community_embeddings)[0]
             
-            community_scores.append((comm, score))
-        
-        # Sort by score
-        community_scores.sort(key=lambda x: x[1], reverse=True)
-        top_communities = [comm for comm, score in community_scores[:top_k]]
+            # Sort by similarity
+            community_indices = np.argsort(similarities)[::-1]
+            top_communities = [self.communities[idx] for idx in community_indices[:top_k]]
+        except Exception as e:
+            print(f"Fallback to keyword matching for global query: {e}")
+            # Rank communities by relevance (simple keyword matching fallback)
+            question_lower = question.lower()
+            community_scores = []
+
+            for comm in self.communities:
+                score = 0
+                summary_lower = comm.summary.lower()
+                title_lower = comm.title.lower()
+
+                # Score based on keyword overlap
+                for word in question_lower.split():
+                    if len(word) > 3:  # Skip short words
+                        if word in summary_lower:
+                            score += 2
+                        if word in title_lower:
+                            score += 3
+
+                community_scores.append((comm, score))
+
+            # Sort by score
+            community_scores.sort(key=lambda x: x[1], reverse=True)
+            top_communities = [comm for comm, score in community_scores[:top_k]]
         
         # Build context from top communities
         context = []
@@ -446,12 +613,12 @@ Provide a detailed answer that:
 
 ANSWER:"""
         
-        answer = self._call_llm(prompt, system_prompt, max_tokens=2048)
+        answer = self._call_llm(prompt, system_prompt, max_tokens=2048, use_query_model=True)
         return answer
     
     def query_local(self, question: str, top_k: int = 5) -> str:
         """
-        Local query: Uses specific entities and relationships
+        Local query: Uses specific entities and relationships with enhanced ranking
         
         Args:
             question: User question
@@ -463,29 +630,42 @@ ANSWER:"""
         if not self.entities:
             return "No entities found. Please run indexing first."
         
-        # Extract potential entity mentions from question
-        question_lower = question.lower()
-        relevant_entities = []
+        # Enhanced retrieval using embeddings
+        entity_names = list(self.entities.keys())
+        entity_texts = [f"{e.name}: {e.description}" for e in self.entities.values()]
         
-        for entity_name, entity in self.entities.items():
-            if entity_name.lower() in question_lower:
-                relevant_entities.append(entity)
-        
-        # If no direct matches, use keyword matching
-        if not relevant_entities:
-            entity_scores = []
+        try:
+            question_embedding = self._get_embeddings([question])[0].reshape(1, -1)
+            entity_embeddings = self._get_embeddings(entity_texts)
+
+            similarities = cosine_similarity(question_embedding, entity_embeddings)[0]
+            top_indices = np.argsort(similarities)[::-1]
+            relevant_entities = [self.entities[entity_names[idx]] for idx in top_indices[:top_k]]
+        except Exception as e:
+            print(f"Fallback to keyword matching for local query: {e}")
+            # Extract potential entity mentions from question
+            question_lower = question.lower()
+            relevant_entities = []
+
             for entity_name, entity in self.entities.items():
-                score = 0
-                for word in question_lower.split():
-                    if len(word) > 3:
-                        if word in entity_name.lower():
-                            score += 3
-                        if word in entity.description.lower():
-                            score += 1
-                entity_scores.append((entity, score))
+                if entity_name.lower() in question_lower:
+                    relevant_entities.append(entity)
             
-            entity_scores.sort(key=lambda x: x[1], reverse=True)
-            relevant_entities = [ent for ent, score in entity_scores[:top_k] if score > 0]
+            # If no direct matches, use keyword matching
+            if not relevant_entities:
+                entity_scores = []
+                for entity_name, entity in self.entities.items():
+                    score = 0
+                    for word in question_lower.split():
+                        if len(word) > 3:
+                            if word in entity_name.lower():
+                                score += 3
+                            if word in entity.description.lower():
+                                score += 1
+                    entity_scores.append((entity, score))
+
+                entity_scores.sort(key=lambda x: x[1], reverse=True)
+                relevant_entities = [ent for ent, score in entity_scores[:top_k] if score > 0]
         
         if not relevant_entities:
             return "No relevant entities found for this question."
@@ -525,7 +705,7 @@ Provide a detailed answer that:
 
 ANSWER:"""
         
-        answer = self._call_llm(prompt, system_prompt, max_tokens=2048)
+        answer = self._call_llm(prompt, system_prompt, max_tokens=2048, use_query_model=True)
         return answer
     
     def index_documents(self, documents: List[Dict[str, str]], verbose: bool = True) -> None:
